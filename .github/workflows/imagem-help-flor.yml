@@ -1,0 +1,48 @@
+# Imagem da Evolution Go usada pelo Help Flor, com as correções do fork, publicada no GHCR
+# (ghcr.io/julianocaju/evolution-go). A tag `help-flor` é a que a VPS puxa; a tag com a versão
+# e o commit serve para voltar atrás.
+name: Imagem do Help Flor (GHCR)
+
+on:
+  push:
+    branches: [help-flor]
+  workflow_dispatch:
+
+jobs:
+  imagem:
+    name: Montar e publicar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Versão
+        id: versao
+        run: echo "versao=$(cat VERSION)-helpflor.$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login no GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Montar e publicar
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/julianocaju/evolution-go:help-flor
+            ghcr.io/julianocaju/evolution-go:${{ steps.versao.outputs.versao }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ steps.versao.outputs.versao }}
