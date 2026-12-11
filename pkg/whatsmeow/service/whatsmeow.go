@@ -359,7 +359,23 @@ func (w whatsmeowService) getAuthContainer() (*sqlstore.Container, error) {
 	return container, nil
 }
 
+// startingClients marks the instances whose StartClient has not finished connecting yet.
+// Help Flor fork: /instance/connect starts the client in a goroutine and a /instance/qr
+// right after it did not see the client registered yet (StartClient fetches the WhatsApp
+// Web version before setting clientPointer), so it started a second client. Both listened
+// on the same kill channel, and the expired QR of the one nobody read tore down the
+// session that had just been paired. The second start now gives up.
+var startingClients sync.Map
+
 func (w whatsmeowService) StartClient(cd *ClientData) {
+
+	if _, emAndamento := startingClients.LoadOrStore(cd.Instance.Id, true); emAndamento {
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Client start already in progress, skipping duplicate start", cd.Instance.Id)
+		return
+	}
+	var liberarInicio sync.Once
+	fimDoInicio := func() { liberarInicio.Do(func() { startingClients.Delete(cd.Instance.Id) }) }
+	defer fimDoInicio()
 
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
 
@@ -501,7 +517,10 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		}
 	}
 
-	client.EnableAutoReconnect = false
+	// Help Flor fork: whatsmeow reconnects the same client by itself in seconds and emits
+	// Connected again. The original turned this off and, on Disconnected, created a new
+	// client (ReconnectClient), which opened new database connections at every drop.
+	client.EnableAutoReconnect = true
 	client.AutoTrustIdentity = true
 
 	mycli := &MyClient{
@@ -611,15 +630,43 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	}
 
 	// Removed auto-reconnect logic to prevent infinite loops
+	fimDoInicio()
 
 	for {
+		// Help Flor fork: a client that is no longer the instance's one (another start
+		// replaced it, or the instance was reconnected, cleared or deleted) shuts itself
+		// down instead of staying alive on the same kill channel. A paired client replaced
+		// by an unpaired one takes the instance back.
+		if atual := w.clientPointer[cd.Instance.Id]; atual != client {
+			if atual != nil && client.Store.ID != nil && atual.Store.ID == nil {
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Paired client replaced by an unpaired one, taking the instance back", cd.Instance.Id)
+				w.clientPointer[cd.Instance.Id] = client
+				w.myClientPointer[cd.Instance.Id] = mycli
+			} else {
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogWarn("[%s] Client is no longer the instance's client, shutting it down", cd.Instance.Id)
+				client.RemoveEventHandler(mycli.eventHandlerID)
+				client.Disconnect()
+				return
+			}
+		}
+
 		select {
-		case <-w.killChannel[cd.Instance.Id]:
+		case _, aberto := <-w.killChannel[cd.Instance.Id]:
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Received kill signal for user '%s'", cd.Instance.Id)
 			client.Disconnect()
 
-			delete(w.clientPointer, cd.Instance.Id)
-			delete(w.myClientPointer, cd.Instance.Id)
+			if w.clientPointer[cd.Instance.Id] == client {
+				delete(w.clientPointer, cd.Instance.Id)
+				delete(w.myClientPointer, cd.Instance.Id)
+			}
+
+			// Help Flor fork: a closed channel means the instance was deleted or its cache
+			// cleared. Restarting here left a "ghost" client of the deleted instance
+			// generating QR codes for minutes.
+			if !aberto {
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Kill channel closed, not restarting client", cd.Instance.Id)
+				return
+			}
 
 			// Limpar cache de userInfo para esta instância
 			w.userInfoCache.Delete(cd.Instance.Token)
@@ -664,7 +711,11 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 				go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
 			}
 
-			// restart client
+			// restart client (Help Flor fork: only while the instance still exists)
+			if _, err := w.instanceRepository.GetInstanceByID(cd.Instance.Id); err != nil {
+				w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Instance no longer exists, not restarting client", cd.Instance.Id)
+				return
+			}
 			w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Restarting client", cd.Instance.Id)
 			w.StartClient(cd)
 			return
@@ -750,6 +801,11 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 			// so we must also consult the ceremony store, otherwise a ceremony
 			// that outlasts QR rotation would have its socket/client torn down.
 			if mycli.WAClient == nil || mycli.WAClient.Store.ID != nil {
+				return
+			}
+			// Help Flor fork: a client that is no longer the instance's one never publishes QR.
+			if !mycli.ehOClienteDaInstancia() {
+				mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] QR rotation of a replaced client stopped", instanceID)
 				return
 			}
 			if mycli.passkeyCeremony != nil && mycli.passkeyCeremony.HasActiveByInstance(instanceID) {
@@ -838,6 +894,12 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 	}()
 }
 
+// ehOClienteDaInstancia tells whether this client is still the one registered for the
+// instance (Help Flor fork, see startingClients).
+func (mycli *MyClient) ehOClienteDaInstancia() bool {
+	return mycli.WAClient != nil && mycli.clientPointer[mycli.userID] == mycli.WAClient
+}
+
 // teardownQR clears the QR state and emits a QRTimeout event, then signals the
 // kill channel so StartClient's select loop performs the actual disconnect and
 // map cleanup. IMPORTANT: this method must NOT delete from the shared
@@ -851,6 +913,14 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 // If reason is non-empty it is included in the QRTimeout payload (max-count path).
 func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	instanceID := mycli.userID
+
+	// Help Flor fork: the expired QR of a replaced client must not signal the kill channel,
+	// which is shared with the instance's current (maybe just paired) client. The replaced
+	// client shuts itself down in StartClient's loop.
+	if !mycli.ehOClienteDaInstancia() {
+		mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] QR timeout of a replaced client ignored", instanceID)
+		return
+	}
 
 	if err := mycli.instanceRepository.UpdateQrcode(instanceID, ""); err != nil {
 		mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Error updating instance: %s", instanceID, err)
@@ -2069,13 +2139,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Error updating instance: %s", mycli.Instance.Id, err)
 		}
 
-		// Trigger instance restart via websocket-capable service (non-blocking)
-		go func(instanceID string) {
-			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Disconnected detected, restarting instance", instanceID)
-			if err := mycli.service.ReconnectClient(instanceID); err != nil {
-				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to restart instance: %v", instanceID, err)
-			}
-		}(mycli.userID)
+		// Help Flor fork: whatsmeow's auto-reconnect brings this same client back and emits
+		// Connected again. The original called ReconnectClient here, which removed the handler
+		// and created a new client at every drop (and new database connections with it).
+		// POST /instance/reconnect is still there for the channel health routine.
+		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Disconnected detected, waiting for whatsmeow auto-reconnect", mycli.userID)
 	case *events.LabelEdit:
 		doWebhook = true
 		postMap["event"] = "LabelEdit"
