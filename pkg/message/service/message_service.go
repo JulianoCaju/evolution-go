@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
@@ -303,7 +304,47 @@ func (m *messageService) ChatPresence(data *ChatPresenceStruct, instance *instan
 
 	m.loggerWrapper.GetLogger(instance.Id).LogInfo("Presence (%s) sent to %s", data.State, data.Number)
 
+	// Help Flor fork: the chatstate above needs the device marked available, and while it is
+	// available WhatsApp stops the push notifications on the account's phone. Without
+	// alwaysOnline, go back to unavailable a little after the last presence of the instance.
+	if !instance.AlwaysOnline {
+		scheduleUnavailable(client, instance.Id, m.loggerWrapper)
+	}
+
 	return ts.String(), nil
+}
+
+// Help Flor fork: one timer per instance, pushed forward by every presence sent through the API.
+const presenceIdle = 20 * time.Second
+
+var presenceTimers = struct {
+	sync.Mutex
+	timers map[string]*time.Timer
+}{timers: map[string]*time.Timer{}}
+
+func scheduleUnavailable(client *whatsmeow.Client, instanceId string, loggerWrapper *logger_wrapper.LoggerManager) {
+	presenceTimers.Lock()
+	defer presenceTimers.Unlock()
+	if timer, ok := presenceTimers.timers[instanceId]; ok {
+		timer.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(presenceIdle, func() {
+		presenceTimers.Lock()
+		if presenceTimers.timers[instanceId] == timer {
+			delete(presenceTimers.timers, instanceId)
+		}
+		presenceTimers.Unlock()
+		if !client.IsConnected() {
+			return
+		}
+		if err := client.SendPresence(context.Background(), types.PresenceUnavailable); err != nil {
+			loggerWrapper.GetLogger(instanceId).LogWarn("[%s] SendPresence(unavailable) after chatstate failed (non-fatal): %v", instanceId, err)
+		} else {
+			loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Marked self as unavailable after chatstate", instanceId)
+		}
+	})
+	presenceTimers.timers[instanceId] = timer
 }
 
 func (m *messageService) MarkRead(data *MarkReadStruct, instance *instance_model.Instance) (string, error) {
