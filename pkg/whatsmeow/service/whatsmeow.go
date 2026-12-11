@@ -27,6 +27,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -1990,6 +1991,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] History sync event received %+v", mycli.userID, evt.Data.SyncType)
 	case *events.AppState:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] App state event received %+v", mycli.userID, evt)
+		// Help Flor: the phone syncs each finished call (result, duration, direction) as a
+		// call log record. Calls made from the phone never become call events, and an answered
+		// incoming call only says "accepted_elsewhere": forward the record as "CallLog" (CALL group).
+		if record := evt.GetCallLogAction().GetCallLogRecord(); record != nil && record.GetCallID() != "" {
+			doWebhook = true
+			postMap["event"] = "CallLog"
+			postMap["data"] = mycli.callLogData(record)
+		}
 	case *events.LoggedOut:
 		doWebhook = true
 		postMap["event"] = "LoggedOut"
@@ -2373,7 +2382,7 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
 			w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
-	case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency":
+	case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency", "CallLog":
 		if contains(subscriptions, "CALL") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
 			w.sendToQueueOrWebhook(instance, queueName, jsonData)
@@ -2664,7 +2673,7 @@ func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, 
 				globalEventType = "HISTORY_SYNC"
 			case "ChatPresence", "Archive":
 				globalEventType = "CHAT_PRESENCE"
-			case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency":
+			case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency", "CallLog":
 				globalEventType = "CALL"
 			case "Connected", "PairSuccess", "TemporaryBan", "LoggedOut", "ConnectFailure", "Disconnected":
 				globalEventType = "CONNECTION"
@@ -2726,7 +2735,7 @@ func (w *whatsmeowService) SendToGlobalQueues(eventType string, payload []byte, 
 			globalEventType = "HISTORY_SYNC"
 		case "ChatPresence", "Archive":
 			globalEventType = "CHAT_PRESENCE"
-		case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency":
+		case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency", "CallLog":
 			globalEventType = "CALL"
 		case "Connected", "PairSuccess", "TemporaryBan", "LoggedOut", "ConnectFailure", "Disconnected":
 			globalEventType = "CONNECTION"
@@ -3048,4 +3057,33 @@ func cleanSenderID(senderID string) string {
 		}
 	}
 	return senderID
+}
+
+// callLogData is the CallLog webhook body. Participants carry the phone number (PhoneJID)
+// when the record only has the anonymous id (@lid) and the store knows the number.
+func (mycli *MyClient) callLogData(record *waSyncAction.CallLogRecord) map[string]interface{} {
+	participants := make([]map[string]interface{}, 0, len(record.GetParticipants()))
+	for _, p := range record.GetParticipants() {
+		item := map[string]interface{}{"UserJID": p.GetUserJID()}
+		if p.CallResult != nil {
+			item["CallResult"] = p.GetCallResult().String()
+		}
+		if jid, err := types.ParseJID(p.GetUserJID()); err == nil && jid.Server == types.HiddenUserServer && mycli.WAClient != nil && mycli.WAClient.Store != nil && mycli.WAClient.Store.LIDs != nil {
+			if pn, err := mycli.WAClient.Store.LIDs.GetPNForLID(context.Background(), jid); err == nil && !pn.IsEmpty() {
+				item["PhoneJID"] = pn.String()
+			}
+		}
+		participants = append(participants, item)
+	}
+	return map[string]interface{}{
+		"CallID":         record.GetCallID(),
+		"CallResult":     record.GetCallResult().String(),
+		"Duration":       record.GetDuration(),
+		"StartTime":      record.GetStartTime(),
+		"IsIncoming":     record.GetIsIncoming(),
+		"IsVideo":        record.GetIsVideo(),
+		"GroupJID":       record.GetGroupJID(),
+		"CallCreatorJID": record.GetCallCreatorJID(),
+		"Participants":   participants,
+	}
 }
